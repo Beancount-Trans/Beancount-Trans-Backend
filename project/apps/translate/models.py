@@ -143,6 +143,7 @@ class ParseFile(models.Model):
             ('processing', '解析中'),
             ('pending_review', '待审核'),
             ('parsed', '已解析'),
+            ('expired', '已过期'),
             ('failed', '解析失败'),
             ('cancelled', '取消解析')
         ]

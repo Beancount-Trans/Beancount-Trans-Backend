@@ -6,8 +6,8 @@
 写入用户级暂存区（复用 ParseReviewService，缓存键 ``parse_result:recurring:{user_id}``），
 再并入统一审核队列并激活 entry_review 待办。
 
-本服务不写任何账本文件，条目写入交由审核确认链路；条目**永不过期、不自动写入**
-（``review_expires_at=None``），语法错误留待确认写入时由现有链路报出。
+本服务不写任何账本文件，条目写入交由审核确认链路；条目与其它来源一样在
+24 小时后过期丢弃，语法错误留待确认写入时由现有链路报出。
 """
 import logging
 import time
@@ -24,8 +24,8 @@ from project.apps.translate.services.parse_review_service import ParseReviewServ
 
 logger = logging.getLogger(__name__)
 
-# 未确认的循环待审核条目保留时长（秒），默认 90 天
-DEFAULT_TTL = 90 * 24 * 3600
+# 未确认的循环待审核条目保留时长（秒），与其它来源一致
+DEFAULT_TTL = ParseReviewService.REVIEW_DEADLINE_SECONDS
 
 
 class RecurringBookkeepingService:
@@ -58,13 +58,11 @@ class RecurringBookkeepingService:
         return cls.get_staging_data(user_id) is not None
 
     @classmethod
-    def touch(cls, user_id) -> None:
-        """读取时续期暂存区 TTL。"""
-        data = cls.get_staging_data(user_id)
-        if data is not None:
-            ParseReviewService.save_parse_result(
-                cls.staging_key(user_id), data, timeout=cls.ttl()
-            )
+    def expires_at(cls, user_id) -> Optional[float]:
+        """暂存区审核截止时间（Unix 时间戳，秒）。"""
+        return ParseReviewService.get_review_expires_at(
+            cls.get_staging_data(user_id), None
+        )
 
     @classmethod
     def clear(cls, user_id) -> bool:
@@ -127,18 +125,23 @@ class RecurringBookkeepingService:
 
     @classmethod
     def _append_to_staging(cls, user_id, entries: List[Dict[str, Any]]) -> bool:
-        """把条目追加到暂存区（review_expires_at 恒为 None，永不自动写入）。"""
+        """把条目追加到暂存区；已有暂存区不延长审核截止时间。"""
         data = cls.get_staging_data(user_id)
+        now = time.time()
         if data is None:
             data = {
                 'formatted_data': [],
-                'created_at': time.time(),
-                'review_expires_at': None,
+                'created_at': now,
+                'review_expires_at': now + ParseReviewService.REVIEW_DEADLINE_SECONDS,
             }
         data.setdefault('formatted_data', [])
         data['formatted_data'].extend(entries)
+        expires_at = ParseReviewService.get_review_expires_at(data, None)
+        timeout = max(0, int(expires_at - now)) if expires_at is not None else cls.ttl()
+        if timeout <= 0:
+            return False
         return ParseReviewService.save_parse_result(
-            cls.staging_key(user_id), data, timeout=cls.ttl()
+            cls.staging_key(user_id), data, timeout=timeout
         )
 
     @classmethod

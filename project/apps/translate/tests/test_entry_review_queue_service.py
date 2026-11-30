@@ -87,6 +87,13 @@ class TestEntryReviewQueueService:
     def test_queue_key(self):
         assert EntryReviewQueueService._queue_key(7) == 'entry_review_queue:7'
 
+    def test_ttl_outlives_review_deadline(self):
+        """队列须比审核截止多留一个清理周期，到期清理任务才能读到引用"""
+        assert (
+            EntryReviewQueueService.DEFAULT_TTL
+            >= ParseReviewService.REVIEW_DEADLINE_SECONDS + 3600
+        )
+
     def test_enqueue_dedup_and_order(self, parse_file_factory):
         """按 (file_id, uuid) 去重追加并保持顺序，返回新增数量"""
         fid1 = parse_file_factory()

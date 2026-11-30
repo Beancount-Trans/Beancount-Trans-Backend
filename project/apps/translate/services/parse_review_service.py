@@ -28,9 +28,9 @@ class ParseReviewService:
     """解析结果缓存服务"""
     
     CACHE_KEY_PREFIX = 'parse_result'
-    REVIEW_DEADLINE_SECONDS = 24 * 3600  # 用户审核截止（对外）
-    # 须长于 REVIEW_DEADLINE 及 Celery Beat 调度间隔，避免到期自动写入时缓存已失效
-    DEFAULT_CACHE_TIMEOUT = 25 * 3600  # Redis TTL（对内）
+    REVIEW_DEADLINE_SECONDS = 24 * 3600  # 待审核条目的保留时长
+    # 缓存与保留时长同寿命：到期即不可再读，由定时任务清理队列引用
+    DEFAULT_CACHE_TIMEOUT = REVIEW_DEADLINE_SECONDS
 
     @classmethod
     def default_tag_overrides(cls) -> Dict[str, List[str]]:

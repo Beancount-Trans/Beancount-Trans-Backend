@@ -561,9 +561,9 @@ class UploadParseReviewView(APIView):
     不创建 File / ParseFile、不生成账单 ``.bean``、也不改动 main.bean 的 include。
 
     落库策略固定为「审核模式」，**不随** ``FormatConfig.parsing_mode_preference``
-    变化：上传解析一律进入用户级审核队列并激活 entry_review 待办，确认写入或
-    到期自动写入时追加到 ``trans/collect.bean``。需要「解析后直接入账」请走
-    Web 解析页的「写入账本」（``/translate/write-collect``）。
+    变化：上传解析一律进入用户级审核队列并激活 entry_review 待办，确认写入时
+    追加到 ``trans/collect.bean``；24 小时内未确认则条目过期丢弃。需要「解析后
+    直接入账」请走 Web 解析页的「写入账本」（``/translate/write-collect``）。
     """
     authentication_classes = [JWTAuthentication]
     permission_classes = [IsAuthenticated]
@@ -854,7 +854,10 @@ class EntryReviewViewSet(APIView):
             return Response({'error': '该文件当前不可审核'}, status=status.HTTP_400_BAD_REQUEST)
         cached_data = ParseReviewService.get_parse_result(parse_file.file_id)
         if ParseReviewService.is_review_expired(cached_data, None):
-            return Response({'error': '解析待办已过期，系统将自动写入'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'error': '解析待办已过期，条目已丢弃，请重新解析'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         return None
 
     def get_source(self, request, data):
@@ -883,7 +886,7 @@ class EntryReviewViewSet(APIView):
             )
         if ParseReviewService.is_review_expired(cached_data, None):
             return Response(
-                {'error': '解析待办已过期，系统将自动写入'},
+                {'error': 'Copilot 记账待办已过期，条目已丢弃，请重新发起记账'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return None

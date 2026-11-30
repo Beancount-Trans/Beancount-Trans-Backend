@@ -4,7 +4,7 @@
 统一条目审核改造后：
 - 审核模式不再创建/激活文件级审核待办，而是把保留条目写入用户级
   统一审核队列（EntryReviewQueueService）并激活 entry_review 待办；
-- 到期自动确认任务为 auto_confirm_expired_entry_reviews。
+- 到期清理任务为 auto_confirm_expired_entry_reviews，行为是丢弃而非写入。
 """
 import pytest
 import time
@@ -333,117 +333,93 @@ class TestParseSingleFileTask:
     
 
 @pytest.mark.django_db
-class TestAutoConfirmExpiredEntryReviews:
-    """auto_confirm_expired_entry_reviews 定时任务测试"""
-    
-    def setup_method(self):
-        """设置测试环境"""
-        pass
-    
-    @patch('project.apps.translate.utils.beancount_validator.BeancountValidator.validate_entries')
-    @patch('project.utils.file.BeanFileManager.get_bean_file_path')
-    def test_auto_confirm_expired_tasks(self, mock_get_bean_path, mock_validate, user, entry_review_task, parse_file, tmp_path):
-        """测试自动确认过期条目审核任务（基于 review_expires_at）"""
-        expired_data = {
+class TestExpireOverdueEntryReviews:
+    """auto_confirm_expired_entry_reviews 定时任务：到期丢弃测试"""
+
+    @staticmethod
+    def _expired_file_data(parse_file, formatted=None):
+        formatted = formatted or (
+            '2025-01-20 * "Test" "Transaction"\n'
+            '    Expenses:Test  100.00 CNY\n'
+            '    Assets:Test  -100.00 CNY\n'
+        )
+        return {
             'file_id': parse_file.file_id,
             'formatted_data': [
                 {
                     'uuid': 'entry-1',
-                    'formatted': '2025-01-20 * "Test" "Transaction"\n    Expenses:Test  100.00 CNY\n    Assets:Test  -100.00 CNY\n',
-                    'edited_formatted': '2025-01-20 * "Test" "Transaction"\n    Expenses:Test  100.00 CNY\n    Assets:Test  -100.00 CNY\n',
+                    'formatted': formatted,
+                    'edited_formatted': formatted,
                     'original_row': {}
                 }
             ],
             'created_at': time.time() - 86400,
             'review_expires_at': time.time() - 3600,
         }
-        ParseReviewService.save_parse_result(parse_file.file_id, expired_data)
-        # 条目进入用户级审核队列
+
+    def test_expired_file_discards_cache_and_marks_expired(
+        self, user, entry_review_task, parse_file, temp_assets
+    ):
+        """到期的账单待审核条目被丢弃：不写账本、缓存删除、文件置为 expired"""
+        ParseReviewService.save_parse_result(
+            parse_file.file_id, self._expired_file_data(parse_file)
+        )
         EntryReviewQueueService.enqueue(
             user.id, [{'file_id': parse_file.file_id, 'uuid': 'entry-1'}]
         )
-        
-        # Mock Beancount 校验
-        mock_validate.return_value = (True, None, [])
-        
-        # Mock bean 文件路径
-        bean_file = tmp_path / 'test_file.bean'
-        bean_file.write_text('', encoding='utf-8')
-        mock_get_bean_path.return_value = str(bean_file)
-        
-        # 执行定时任务
+        before = _collect_text(user) or ''
+
         result = auto_confirm_expired_entry_reviews()
-        
-        # 验证 ParseFile 状态更新为 parsed
+
         parse_file.refresh_from_db()
-        assert parse_file.status == 'parsed'
-        
-        # 验证 entry_review 待办状态更新为 completed
+        assert parse_file.status == 'expired'
+        assert parse_file.error_message == '审核超时，条目已丢弃，请重新解析'
+        assert ParseReviewService.get_parse_result(parse_file.file_id) is None
+
         entry_review_task.refresh_from_db()
         assert entry_review_task.status == 'completed'
-        
-        # 验证用户级审核队列已清空
         assert EntryReviewQueueService.is_empty(user.id) is True
-        
-        # 验证文件已写入
-        assert bean_file.read_text(encoding='utf-8') != ''
-        assert result == {'confirmed_count': 1, 'error_count': 0}
-    
-    @patch('project.apps.translate.utils.beancount_validator.BeancountValidator.validate_entries')
-    @patch('project.utils.file.BeanFileManager.get_bean_file_path')
-    def test_auto_confirm_expired_tasks_validation_error(self, mock_get_bean_path, mock_validate, user, entry_review_task, parse_file, tmp_path, caplog):
-        """测试自动确认过期任务时 Beancount 语法错误，日志记录具体错误条目"""
-        expired_data = {
-            'file_id': parse_file.file_id,
-            'formatted_data': [
-                {
-                    'uuid': 'entry-1',
-                    'formatted': 'invalid beancount syntax',
-                    'edited_formatted': 'invalid beancount syntax',
-                    'original_row': {}
-                }
-            ],
-            'created_at': time.time() - 86400,
-            'review_expires_at': time.time() - 3600,
+        assert (_collect_text(user) or '') == before
+        assert result == {
+            'expired_count': 1,
+            'discarded_entries': 1,
+            'error_count': 0,
         }
-        ParseReviewService.save_parse_result(parse_file.file_id, expired_data)
+
+    def test_expired_file_discards_even_when_syntax_invalid(
+        self, user, entry_review_task, parse_file, temp_assets
+    ):
+        """过期丢弃不再做语法校验：内容不合法也直接丢弃"""
+        ParseReviewService.save_parse_result(
+            parse_file.file_id,
+            self._expired_file_data(parse_file, 'invalid beancount syntax'),
+        )
         EntryReviewQueueService.enqueue(
             user.id, [{'file_id': parse_file.file_id, 'uuid': 'entry-1'}]
         )
-        
-        # Mock Beancount 校验返回错误
-        mock_validate.return_value = (False, 'Syntax error', ['Error message'])
-        
-        # Mock bean 文件路径（避免实际写入文件）
-        bean_file = tmp_path / 'test_file.bean'
-        mock_get_bean_path.return_value = str(bean_file)
-        
-        import logging
-        with caplog.at_level(logging.ERROR, logger='project.apps.translate.tasks'):
-            result = auto_confirm_expired_entry_reviews()
-        
-        # 验证 ParseFile 状态未更新（因为校验失败）
+
+        result = auto_confirm_expired_entry_reviews()
+
         parse_file.refresh_from_db()
-        assert parse_file.status == 'pending_review'  # 保持原状态
-        
-        # 验证 entry_review 待办状态未更新
-        entry_review_task.refresh_from_db()
-        assert entry_review_task.status == 'pending'  # 保持原状态
-        
-        # 验证未写盘
-        assert not bean_file.exists()
-        
-        # 验证队列中引用仍在
-        assert EntryReviewQueueService.list_refs(user.id) == [
-            {'file_id': parse_file.file_id, 'uuid': 'entry-1'}
-        ]
-        assert result['error_count'] == 1
-        
-        # 验证日志中包含具体错误条目信息（index、uuid）
-        assert any('错误条目' in rec.message for rec in caplog.records)
-        assert any('index=0' in rec.message for rec in caplog.records)
-        assert any('entry-1' in rec.message for rec in caplog.records)
-    
+        assert parse_file.status == 'expired'
+        assert ParseReviewService.get_parse_result(parse_file.file_id) is None
+        assert EntryReviewQueueService.is_empty(user.id) is True
+        assert result['expired_count'] == 1
+        assert result['error_count'] == 0
+
+    def test_missing_cache_marks_file_expired(self, user, entry_review_task, parse_file):
+        """缓存先于清理任务过期时，仍需把文件状态收口为 expired"""
+        EntryReviewQueueService.enqueue(
+            user.id, [{'file_id': parse_file.file_id, 'uuid': 'entry-1'}]
+        )
+
+        result = auto_confirm_expired_entry_reviews()
+
+        parse_file.refresh_from_db()
+        assert parse_file.status == 'expired'
+        assert EntryReviewQueueService.is_empty(user.id) is True
+        assert result['expired_count'] == 1
+
     def test_auto_confirm_expired_tasks_not_expired(self, user, entry_review_task, parse_file):
         """测试未过期的任务不会被处理（基于 review_expires_at）"""
         future_data = {
@@ -481,7 +457,7 @@ class TestAutoConfirmExpiredEntryReviews:
 
 
 # ======================================================================
-# Copilot 记账来源的到期自动写入测试
+# Copilot 记账来源的到期丢弃测试
 # ======================================================================
 COPILOT_EXPENSE_ACCOUNT = 'Expenses:Shopping:Food'
 COPILOT_ASSET_ACCOUNT = 'Assets:Bank:CMB'
@@ -551,60 +527,51 @@ def _collect_text(user):
 
 
 @pytest.mark.django_db
-class TestAutoConfirmExpiredCopilotEntries:
-    """Copilot 暂存区到期自动写入 collect.bean"""
+class TestExpireOverdueCopilotEntries:
+    """Copilot 暂存区到期丢弃，不写 collect.bean"""
 
-    def test_expired_copilot_appends_to_collect_bean(self, user, entry_review_task, temp_assets):
+    def test_expired_copilot_discards_without_writing(self, user, entry_review_task, temp_assets):
         _create_copilot_entries(user, [
             _copilot_entry(narration='第一笔'),
             _copilot_entry(narration='第二笔'),
         ])
-        staging_key = CopilotBookkeepingService.staging_key(user.id)
+        # 建账户本身会写入 open/note，这里比较任务执行前后账本是否被追加内容
+        before = _collect_text(user) or ''
         _expire_copilot_staging(user)
-        directives = [
-            entry['formatted'].rstrip()
-            for entry in ParseReviewService.get_parse_result(staging_key)['formatted_data']
-        ]
-
-        collect_path = _collect_path(user)
-        collect_path.parent.mkdir(parents=True, exist_ok=True)
-        existing = (
-            '2025-01-01 * "已有" "历史条目"\n'
-            '    Expenses:Old  1.00 CNY\n'
-            '    Assets:Old  -1.00 CNY\n\n'
-        )
-        collect_path.write_text(COLLECT_HEADER + existing, encoding='utf-8')
 
         result = auto_confirm_expired_entry_reviews()
 
-        assert result == {'confirmed_count': 1, 'error_count': 0}
-        text = collect_path.read_text(encoding='utf-8')
-        assert text.startswith(COLLECT_HEADER)
-        assert existing in text
-        for directive in directives:
-            assert directive in text
-
-        # 暂存区与引用被清理，待办完成
+        assert result == {
+            'expired_count': 1,
+            'discarded_entries': 2,
+            'error_count': 0,
+        }
         assert CopilotBookkeepingService.has_staging(user.id) is False
         assert EntryReviewQueueService.is_empty(user.id) is True
         entry_review_task.refresh_from_db()
         assert entry_review_task.status == 'completed'
+        assert (_collect_text(user) or '') == before
 
     def test_not_expired_copilot_keeps_staging(self, user, entry_review_task, temp_assets):
         _create_copilot_entries(user)
-        # 建账户本身会写入 open/note，这里比较任务执行前后账本是否被追加内容
         before = _collect_text(user) or ''
 
         result = auto_confirm_expired_entry_reviews()
 
-        assert result == {'confirmed_count': 0, 'error_count': 0}
+        assert result == {
+            'expired_count': 0,
+            'discarded_entries': 0,
+            'error_count': 0,
+        }
         assert CopilotBookkeepingService.has_staging(user.id) is True
         assert len(EntryReviewQueueService.list_refs(user.id)) == 1
         assert (_collect_text(user) or '') == before
         entry_review_task.refresh_from_db()
         assert entry_review_task.status == 'pending'
 
-    def test_expired_copilot_syntax_error_keeps_staging(self, user, entry_review_task, temp_assets):
+    def test_expired_copilot_discards_even_with_invalid_syntax(
+        self, user, entry_review_task, temp_assets
+    ):
         _create_copilot_entries(user)
         staging_key = CopilotBookkeepingService.staging_key(user.id)
         entry_uuid = CopilotBookkeepingService.list_entries(user.id)[0]['uuid']
@@ -615,9 +582,13 @@ class TestAutoConfirmExpiredCopilotEntries:
 
         result = auto_confirm_expired_entry_reviews()
 
-        assert result == {'confirmed_count': 0, 'error_count': 1}
-        assert CopilotBookkeepingService.has_staging(user.id) is True
-        assert len(EntryReviewQueueService.list_refs(user.id)) == 1
-        assert 'invalid beancount syntax' not in (_collect_text(user) or '')
+        assert result == {
+            'expired_count': 1,
+            'discarded_entries': 1,
+            'error_count': 0,
+        }
+        assert CopilotBookkeepingService.has_staging(user.id) is False
+        assert EntryReviewQueueService.is_empty(user.id) is True
         entry_review_task.refresh_from_db()
-        assert entry_review_task.status == 'pending'
+        assert entry_review_task.status == 'completed'
+        assert 'invalid beancount syntax' not in (_collect_text(user) or '')

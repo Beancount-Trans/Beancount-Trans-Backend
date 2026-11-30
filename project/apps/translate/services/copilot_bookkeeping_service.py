@@ -6,7 +6,7 @@ Copilot 记账条目暂存区服务
 Beancount 条目，写入用户级暂存区（复用 ParseReviewService，缓存键
 ``parse_result:copilot:{user_id}``），再并入统一审核队列并激活 entry_review 待办。
 
-本服务不写任何账本文件，条目写入交由审核确认 / 到期自动写入链路。
+本服务不写任何账本文件，条目只在审核确认后写入；到期未确认会被丢弃。
 """
 import logging
 import re
@@ -383,8 +383,8 @@ class CopilotBookkeepingService:
     def _append_to_staging(cls, user_id, entries: List[Dict[str, Any]]) -> bool:
         """把条目追加到暂存区；已有暂存区不延长审核截止时间。"""
         data = cls.get_staging_data(user_id)
+        now = time.time()
         if data is None:
-            now = time.time()
             data = {
                 'formatted_data': [],
                 'created_at': now,
@@ -392,10 +392,14 @@ class CopilotBookkeepingService:
             }
         data.setdefault('formatted_data', [])
         data['formatted_data'].extend(entries)
+        expires_at = ParseReviewService.get_review_expires_at(data, None)
+        timeout = max(0, int(expires_at - now)) if expires_at is not None else cls.ttl()
+        if timeout <= 0:
+            return False
         return ParseReviewService.save_parse_result(
             cls.staging_key(user_id),
             data,
-            timeout=ParseReviewService.DEFAULT_CACHE_TIMEOUT,
+            timeout=timeout,
         )
 
     @classmethod
@@ -403,7 +407,7 @@ class CopilotBookkeepingService:
         """把账单解析得到的条目并入暂存区与统一审核队列，返回入队条数。
 
         条目自带 ``file_name``（上传账单名），审核页与移动端据此分组展示；
-        不写任何账本文件，写入交由审核确认 / 到期自动写入链路。
+        不写任何账本文件，条目只在审核确认后写入，到期未确认会被丢弃。
         调用方需自行持有条目审核队列锁。
         """
         staged = [entry for entry in entries if entry.get('uuid')]

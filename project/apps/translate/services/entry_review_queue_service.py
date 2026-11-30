@@ -25,7 +25,9 @@ class EntryReviewQueueService:
 
     CACHE_KEY_PREFIX = 'entry_review_queue'
     LOCK_KEY_PREFIX = 'entry_review_lock'
-    DEFAULT_TTL = 25 * 3600
+    # 须比审核截止多留一个 Beat 周期以上，否则到期清理任务读不到引用，
+    # 账单文件无法收口为 expired 状态
+    DEFAULT_TTL = ParseReviewService.REVIEW_DEADLINE_SECONDS + 2 * 3600
 
     SOURCE_FILE = 'file'
     SOURCE_COPILOT = 'copilot'
@@ -141,6 +143,11 @@ class EntryReviewQueueService:
             return False
 
     @classmethod
+    def raw_refs(cls, user_id: int) -> List[Dict[str, Any]]:
+        """返回原始引用（不做有效性校验），供到期清理任务使用。"""
+        return cls._get_refs(user_id)
+
+    @classmethod
     def list_refs(cls, user_id: int) -> List[Dict[str, Any]]:
         """返回有效引用；读取时顺带剔除缓存已过期的引用"""
         refs = cls._get_refs(user_id)
@@ -241,6 +248,15 @@ class EntryReviewQueueService:
             if expires_at is not None:
                 expires_values.append(expires_at)
 
+        if any(cls.ref_source(ref) == cls.SOURCE_RECURRING for ref in refs):
+            from project.apps.translate.services.recurring_bookkeeping_service import (
+                RecurringBookkeepingService,
+            )
+
+            expires_at = RecurringBookkeepingService.expires_at(user_id)
+            if expires_at is not None:
+                expires_values.append(expires_at)
+
         for ref in refs:
             if cls.ref_source(ref) in (cls.SOURCE_COPILOT, cls.SOURCE_RECURRING):
                 continue
@@ -278,8 +294,6 @@ class EntryReviewQueueService:
                     RecurringBookkeepingService,
                 )
 
-                # 读取时续期，保证未确认的循环条目长期保留
-                RecurringBookkeepingService.touch(user_id)
                 entry = RecurringBookkeepingService.get_entry(user_id, entry_uuid)
                 if entry is not None:
                     entries.append(entry)

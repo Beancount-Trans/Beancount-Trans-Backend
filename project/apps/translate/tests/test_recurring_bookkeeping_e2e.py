@@ -2,10 +2,11 @@
 
 覆盖：RecurringTask(kind='generate_review') 到期 → 固定模板原样入统一审核队列
 → entry_review 待办 pending → 审核页确认 → trans/collect.bean 追加写入、待办完成；
-以及「永不过期、不自动写入」。
+以及「24 小时后过期丢弃，不自动写入」。
 
 仅把 settings.ASSETS_BASE_PATH 指向临时目录，避免污染真实 Assets/。
 """
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from project.apps.reconciliation.services import RecurringTaskService
 from project.apps.translate.services.entry_review_queue_service import (
     EntryReviewQueueService,
 )
+from project.apps.translate.services.parse_review_service import ParseReviewService
 from project.apps.translate.services.recurring_bookkeeping_service import (
     RecurringBookkeepingService,
 )
@@ -89,8 +91,10 @@ def test_recurring_generate_review_full_chain(user, temp_assets):
     # 模板原样：无占位符替换、无语法校验
     assert entries[0]['formatted'] == TEMPLATE
 
-    # 永不过期：无审核截止时间，不参与自动写入
-    assert EntryReviewQueueService.earliest_expires_at(user.id) is None
+    # 与其它来源一致：24 小时后过期丢弃
+    expires_at = EntryReviewQueueService.earliest_expires_at(user.id)
+    assert expires_at is not None
+    assert expires_at > time.time()
 
     # 确认前 collect.bean 未被改动
     assert collect_path.read_text(encoding='utf-8') == collect_before
@@ -102,7 +106,7 @@ def test_recurring_generate_review_full_chain(user, temp_assets):
     assert results.status_code == status.HTTP_200_OK
     assert results.data['entry_count'] == 1
     assert results.data['entries'][0]['source'] == 'recurring'
-    assert results.data['review_expires_at'] is None
+    assert results.data['review_expires_at'] is not None
 
     # 编辑循环条目：写回循环暂存区，不应报「文件不存在」
     entry_uuid = results.data['entries'][0]['uuid']
@@ -131,8 +135,8 @@ def test_recurring_generate_review_full_chain(user, temp_assets):
 
 
 @pytest.mark.django_db
-def test_auto_confirm_skips_recurring(user, temp_assets):
-    """到期自动写入任务跳过 recurring 来源：引用保留、待办仍 pending、不写账本。"""
+def test_auto_confirm_keeps_unexpired_recurring(user, temp_assets):
+    """到期任务跳过未过期的 recurring 条目：引用保留、待办仍 pending、不写账本。"""
     BeanFileManager.init_user_bean_structure(user)
     collect_path = Path(BeanFileManager.get_collect_bean_path(user))
 
@@ -150,5 +154,34 @@ def test_auto_confirm_skips_recurring(user, temp_assets):
         task_type='entry_review', content_type=content_type, object_id=user.id
     )
     assert task.status == 'pending'
+
+    assert TEMPLATE not in collect_path.read_text(encoding='utf-8')
+
+
+@pytest.mark.django_db
+def test_auto_confirm_discards_expired_recurring(user, temp_assets):
+    """到期的 recurring 条目被丢弃：暂存区与引用清空、待办完成、不写账本。"""
+    BeanFileManager.init_user_bean_structure(user)
+    collect_path = Path(BeanFileManager.get_collect_bean_path(user))
+
+    _make_review_kind_definition(user)
+    staging_key = RecurringBookkeepingService.staging_key(user.id)
+    data = ParseReviewService.get_parse_result(staging_key)
+    data['review_expires_at'] = time.time() - 3600
+    assert ParseReviewService.save_parse_result(staging_key, data) is True
+
+    from project.apps.translate.tasks import auto_confirm_expired_entry_reviews
+
+    result = auto_confirm_expired_entry_reviews()
+
+    assert result['expired_count'] == 1
+    assert RecurringBookkeepingService.has_staging(user.id) is False
+    assert EntryReviewQueueService.list_refs(user.id) == []
+
+    content_type = ContentType.objects.get_for_model(User)
+    task = ScheduledTask.objects.get(
+        task_type='entry_review', content_type=content_type, object_id=user.id
+    )
+    assert task.status == 'completed'
 
     assert TEMPLATE not in collect_path.read_text(encoding='utf-8')
