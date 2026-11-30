@@ -1,5 +1,11 @@
 # Changelog
 
+## [6.5.0](https://github.com/Beancount-Trans/Beancount-Trans-Backend/compare/6.4.0...6.5.0) (2026-11-30)
+
+### Features
+
+* **translate:** 待审核条目到期改为丢弃 ([b1a579a](https://github.com/Beancount-Trans/Beancount-Trans-Backend/commit/b1a579a1f47e73cab9787aed8f0cd5b2f071d860))
+
 ## [6.4.0](https://github.com/Beancount-Trans/Beancount-Trans-Backend/compare/6.3.0...6.4.0) (2026-11-14)
 
 ### Features
